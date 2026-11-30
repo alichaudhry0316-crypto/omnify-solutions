@@ -16,54 +16,88 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
-const admin = require('firebase-admin');
+// Firebase Admin SDK v14 uses the modular server APIs.
+const { getApps, initializeApp, cert } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
+const { getFirestore } = require('firebase-admin/firestore');
 
 // -----------------------------------------------------------------------------
 // Environment + Firebase bootstrap
 // -----------------------------------------------------------------------------
 
-const requiredEnv = [
+const requiredAdminEnv = [
   'FIREBASE_PROJECT_ID',
   'FIREBASE_CLIENT_EMAIL',
   'FIREBASE_PRIVATE_KEY'
 ];
 
-const missingEnv = requiredEnv.filter((key) => !String(process.env[key] || '').trim());
-if (!String(process.env.FIREBASE_WEB_API_KEY || process.env.FIREBASE_API_KEY || '').trim()) {
-  missingEnv.push('FIREBASE_WEB_API_KEY (or legacy FIREBASE_API_KEY)');
-}
+const missingAdminEnv = requiredAdminEnv.filter(
+  (key) => !String(process.env[key] || '').trim()
+);
+const webApiKey = String(
+  process.env.FIREBASE_WEB_API_KEY || process.env.FIREBASE_API_KEY || ''
+).trim();
+const webApiKeyConfigured = Boolean(webApiKey);
 
 function firebaseWebApiKey() {
-  return process.env.FIREBASE_WEB_API_KEY || process.env.FIREBASE_API_KEY || '';
+  return webApiKey;
+}
+
+function normalizePrivateKey(value) {
+  let key = String(value || '').trim();
+
+  // Some Vercel setups store the PEM value with surrounding quotes.
+  if ((key.startsWith('"') && key.endsWith('"')) ||
+      (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1).trim();
+  }
+
+  // Convert escaped newlines from Vercel's single-line environment value.
+  key = key.replace(/\\n/g, '\n').replace(/\\r/g, '').replace(/\r\n/g, '\n').trim();
+
+  if (!key.includes('-----BEGIN PRIVATE KEY-----') ||
+      !key.includes('-----END PRIVATE KEY-----')) {
+    throw new Error('FIREBASE_PRIVATE_KEY must contain a complete service-account PEM private key.');
+  }
+
+  return key;
 }
 
 let firebaseReady = false;
+let firebaseInitError = null;
 let db = null;
 let auth = null;
 
-if (missingEnv.length === 0) {
+if (missingAdminEnv.length === 0) {
   try {
-    const privateKey = process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n');
-    const app = admin.apps.length
-      ? admin.app()
-      : admin.initializeApp({
-          credential: admin.credential.cert({
-            projectId: process.env.FIREBASE_PROJECT_ID,
-            clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-            privateKey
-          })
-        });
+    const projectId = String(process.env.FIREBASE_PROJECT_ID).trim();
+    const clientEmail = String(process.env.FIREBASE_CLIENT_EMAIL).trim();
+    const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
 
-    db = admin.firestore(app);
-    auth = admin.auth(app);
-    firebaseReady = true;
+    // Reuse the default app on Vercel warm starts; otherwise initialize it.
+    const existingDefaultApp = getApps().find((item) => item.name === '[DEFAULT]');
+    const firebaseApp = existingDefaultApp || initializeApp({
+      credential: cert({ projectId, clientEmail, privateKey })
+    });
+
+    db = getFirestore(firebaseApp);
+    auth = getAuth(firebaseApp);
+    firebaseReady = Boolean(db && auth);
+
+    if (firebaseReady) console.log('Firebase Admin SDK initialized successfully.');
   } catch (error) {
-    // Do not print the service-account key or full credential object to logs.
-    console.error('Firebase initialization failed:', error.code || error.message);
+    firebaseInitError = error.code || error.message || 'Unknown Firebase initialization error';
+    // Never log the service-account key or credential object.
+    console.error('Firebase initialization failed:', firebaseInitError);
   }
 } else {
-  console.error('Missing required Vercel environment variables:', missingEnv.join(', '));
+  console.error('Missing required Vercel environment variables:', missingAdminEnv.join(', '));
 }
+
+const missingEnvironmentVariables = [
+  ...missingAdminEnv,
+  ...(!webApiKeyConfigured ? ['FIREBASE_WEB_API_KEY (or FIREBASE_API_KEY)'] : [])
+];
 
 const app = express();
 app.disable('x-powered-by');
@@ -71,7 +105,7 @@ app.set('trust proxy', 1);
 
 const allowedOrigins = (process.env.FRONTEND_ORIGINS || process.env.FRONTEND_ORIGIN || '')
   .split(',')
-  .map((origin) => origin.trim().replace(/\/$/, ''))
+  .map((origin) => origin.trim().replace(/\/+$/, '').toLowerCase())
   .filter(Boolean);
 
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -79,14 +113,16 @@ app.use(cors({
   origin(origin, callback) {
     // Requests without Origin (health checks, server-to-server tools) are allowed.
     if (!origin) return callback(null, true);
-    if (allowedOrigins.length > 0 && allowedOrigins.includes(origin.replace(/\/$/, ''))) {
+    const normalizedOrigin = String(origin).replace(/\/+$/, '').toLowerCase();
+    if (allowedOrigins.length > 0 && allowedOrigins.includes(normalizedOrigin)) {
       return callback(null, true);
     }
     return callback(new Error('Origin not allowed'));
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-  maxAge: 86400
+  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+  maxAge: 86400,
+  optionsSuccessStatus: 204
 }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
@@ -107,6 +143,13 @@ const fail = (res, status, message) => response(res, status, false, null, messag
 function requireFirebase(req, res, next) {
   if (!firebaseReady || !db || !auth) {
     return fail(res, 503, 'Backend is not configured. Check Firebase environment variables in Vercel.');
+  }
+  return next();
+}
+
+function requireFirebaseWebApiKey(req, res, next) {
+  if (!webApiKeyConfigured) {
+    return fail(res, 503, 'Firebase Web API key is missing. Add FIREBASE_WEB_API_KEY or FIREBASE_API_KEY in Vercel.');
   }
   return next();
 }
@@ -216,8 +259,14 @@ async function firebasePasswordSignIn(email, password) {
 function addMonths(date, months) {
   const result = new Date(date);
   const originalDay = result.getDate();
-  result.setMonth(result.getMonth() + months);
-  if (result.getDate() < originalDay) result.setDate(0);
+  const targetMonth = result.getMonth() + months;
+  const targetYear = result.getFullYear() + Math.floor(targetMonth / 12);
+  const normalizedMonth = ((targetMonth % 12) + 12) % 12;
+  const lastDayOfTargetMonth = new Date(targetYear, normalizedMonth + 1, 0).getDate();
+
+  result.setDate(1);
+  result.setFullYear(targetYear, normalizedMonth, 1);
+  result.setDate(Math.min(originalDay, lastDayOfTargetMonth));
   return result;
 }
 
@@ -253,22 +302,45 @@ function validHttpUrl(value) {
 
 app.get('/', (req, res) => response(res, 200, true, {
   name: 'Omnify Solutions API',
-  version: '2.0.0',
+  version: '2.1.0',
   status: firebaseReady ? 'ready' : 'setup-required',
   health: '/api/health'
 }, 'Omnify Solutions API is running.'));
 
-app.get('/api/health', (req, res) => response(res, firebaseReady ? 200 : 503, firebaseReady, {
-  service: 'omnify-api',
-  firebase: firebaseReady,
-  environmentConfigured: missingEnv.length === 0
-}, firebaseReady ? 'API is healthy.' : 'Firebase environment variables are missing.'));
+app.get('/api/health', (req, res) => {
+  const healthy = firebaseReady && webApiKeyConfigured;
+  const message = healthy
+    ? 'API is healthy.'
+    : missingAdminEnv.length
+      ? 'Firebase service-account environment variables are missing.'
+      : !firebaseReady
+        ? 'Firebase Admin SDK initialization failed. Check Vercel runtime logs and service-account credentials.'
+        : 'Firebase Admin is ready, but the Firebase Web API key is missing.';
+
+  return response(res, healthy ? 200 : 503, healthy, {
+    service: 'omnify-api',
+    firebase: firebaseReady,
+    webApiKeyConfigured,
+    environmentConfigured: missingEnvironmentVariables.length === 0,
+    missingVariables: missingEnvironmentVariables
+  }, message);
+});
 
 // -----------------------------------------------------------------------------
 // Authentication routes
 // -----------------------------------------------------------------------------
 
-app.post('/api/auth/signup', authRateLimit, requireFirebase, async (req, res) => {
+// These endpoints are API actions and must be called with POST (the website does this).
+app.get('/api/auth/signup', (req, res) => {
+  res.set('Allow', 'POST');
+  return fail(res, 405, 'Use the signup form; this endpoint requires a POST request.');
+});
+app.get('/api/auth/login', (req, res) => {
+  res.set('Allow', 'POST');
+  return fail(res, 405, 'Use the login form; this endpoint requires a POST request.');
+});
+
+app.post('/api/auth/signup', authRateLimit, requireFirebase, requireFirebaseWebApiKey, async (req, res) => {
   let createdUid = null;
   try {
     const email = String(req.body.email || '').trim().toLowerCase();
@@ -316,7 +388,7 @@ app.post('/api/auth/signup', authRateLimit, requireFirebase, async (req, res) =>
   }
 });
 
-app.post('/api/auth/login', authRateLimit, requireFirebase, async (req, res) => {
+app.post('/api/auth/login', authRateLimit, requireFirebase, requireFirebaseWebApiKey, async (req, res) => {
   try {
     const email = String(req.body.email || '').trim().toLowerCase();
     const password = String(req.body.password || '');
@@ -362,7 +434,7 @@ app.post('/api/auth/login', authRateLimit, requireFirebase, async (req, res) => 
   }
 });
 
-app.post('/api/auth/refresh', requireFirebase, async (req, res) => {
+app.post('/api/auth/refresh', requireFirebase, requireFirebaseWebApiKey, async (req, res) => {
   try {
     const refreshToken = String(req.body.refreshToken || '');
     if (!refreshToken) return fail(res, 400, 'Refresh token is required.');
@@ -1109,10 +1181,12 @@ app.use('/api', (req, res) => fail(res, 404, `Route ${req.method} ${req.path} no
 app.use((error, req, res, next) => {
   if (error && error.message === 'Origin not allowed') return fail(res, 403, 'This website origin is not allowed.');
   if (error && error.type === 'entity.too.large') return fail(res, 413, 'Request body is too large.');
+  if (error && error.type === 'entity.parse.failed') return fail(res, 400, 'Invalid JSON request body.');
   console.error('Unhandled API error:', error?.code || error?.message || 'Unknown error');
   return fail(res, 500, 'Internal server error.');
 });
 
+// Firebase Admin SDK v14 modular API + Vercel Node runtime.
 // Vercel Node runtime expects the Express app to be exported.
 // The same file can also be started locally with `npm start`.
 if (require.main === module) {
